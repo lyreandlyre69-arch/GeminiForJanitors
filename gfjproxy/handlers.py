@@ -1,8 +1,9 @@
 import re
+import time
 from random import randint
 from typing import Any, cast
 
-from ._globals import BANNER, BANNER_VERSION
+from ._globals import BANNER, BANNER_VERSION, PROCESS_TIMEOUT
 from .commands import CommandError, CommandExit
 from .logging import xlog
 from .models import (
@@ -137,6 +138,21 @@ def _handle_request(
 # 429: rate limited or out of quota. 502 also covers empty/filtered responses.
 FALLBACK_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
 
+# Quota and rate limits apply per API key, so another of the user's keys may
+# still be able to serve the same model.
+OTHER_KEY_STATUSES = frozenset({429})
+
+# Short-lived provider hiccups: the same model is retried once, after a pause,
+# before moving on.
+RETRY_STATUSES = frozenset({500, 503, 529})
+
+# Seconds to wait before retrying the same model.
+RETRY_DELAY = 2.0
+
+# No new attempt is started past this many seconds, so a slow chain can't run
+# into the worker timeout (one Gemini request can take up to 90 seconds).
+CHAIN_TIME_BUDGET = max(PROCESS_TIMEOUT - 95, 30)
+
 
 def _should_fallback(result: JaiResult) -> bool:
     """Returns true when a failed result is worth retrying on another model.
@@ -164,6 +180,23 @@ def _fallback_chain(api_key: str, fallback: list[str]) -> tuple[str, list[str]]:
     return provider_name, chain
 
 
+def _fallback_keys(jai_req: JaiRequest, provider_name: str) -> list[str]:
+    """Lists the user's API keys for the provider, starting with this request's key.
+
+    The rest follow in the user's own rotation order. Keys for other providers
+    and repeated keys are dropped."""
+    keys = jai_req.api_keys or [jai_req.api_key]
+    start = keys.index(jai_req.api_key) if jai_req.api_key in keys else 0
+
+    ordered: list[str] = [jai_req.api_key] if jai_req.api_key else []
+    for offset in range(len(keys)):
+        key = keys[(start + offset) % len(keys)]
+        if key not in ordered and _resolve_provider(key)[0] == provider_name:
+            ordered.append(key)
+
+    return ordered
+
+
 def _handle_request_chain(
     user: XUID,
     jai_req: JaiRequest,
@@ -171,6 +204,11 @@ def _handle_request_chain(
     settings: dict[str, Any] | None = None,
 ) -> JaiResult:
     """Dispatch a request, falling back to the next model on failure.
+
+    Each model is tried on every one of the user's keys before moving on:
+    - a rate limit or quota error (429) moves to the user's next key;
+    - a temporary provider error (500/503/529) retries the same model once;
+    - anything else worth a fallback moves straight to the next model.
 
     Without a fallback chain this behaves exactly like _handle_request."""
     provider_name, chain = _fallback_chain(jai_req.api_key, jai_req.fallback)
@@ -182,9 +220,17 @@ def _handle_request_chain(
             user, jai_req.api_key, jai_req.models, messages, settings
         )
 
-    xlog(user, f"Fallback chain: {', '.join(chain)}")
+    keys = _fallback_keys(jai_req, provider_name)
 
+    xlog(
+        user,
+        f"Fallback chain: {', '.join(chain)}"
+        + (f" ({len(keys)} keys)" if len(keys) > 1 else ""),
+    )
+
+    started = time.monotonic()
     failures: list[tuple[str, JaiResult]] = []
+    out_of_time = False
 
     for index, model in enumerate(chain):
         models = dict(jai_req.models)
@@ -196,24 +242,56 @@ def _handle_request_chain(
                 f"Falling back to {provider_name}/{model} ({index + 1}/{len(chain)})",
             )
 
-        result = _handle_request(user, jai_req.api_key, models, messages, settings)
+        retried = False
+        key_index = 0
 
-        if result:
-            if failures:
-                track_stats("r.fallback.recovered")
-                failed_model, failed_result = failures[-1]
-                note = (
-                    f"`{failed_model}` failed ({failed_result.status}), "
-                    f"this message was answered by `{model}`."
+        while key_index < len(keys):
+            if failures and time.monotonic() - started > CHAIN_TIME_BUDGET:
+                xlog(user, "Fallback chain ran out of time")
+                out_of_time = True
+                break
+
+            result = _handle_request(user, keys[key_index], models, messages, settings)
+
+            if result:
+                if failures:
+                    track_stats("r.fallback.recovered")
+                    failed_model, failed_result = failures[-1]
+                    if failed_model != model:
+                        note = (
+                            f"`{failed_model}` failed ({failed_result.status}), "
+                            f"this message was answered by `{model}`."
+                        )
+                        result.extras = (
+                            f"{note}\n{result.extras}" if result.extras else note
+                        )
+                return result
+
+            failures.append((model, result))
+
+            if not _should_fallback(result):
+                xlog(user, f"Not falling back on status {result.status}")
+                return result
+
+            if result.status in RETRY_STATUSES and not retried:
+                retried = True
+                xlog(user, f"Retrying {model} after status {result.status}")
+                time.sleep(RETRY_DELAY)
+                continue
+
+            if result.status in OTHER_KEY_STATUSES and key_index + 1 < len(keys):
+                key_index += 1
+                xlog(
+                    user,
+                    f"Trying {model} with key {key_index + 1}/{len(keys)}"
+                    f" after status {result.status}",
                 )
-                result.extras = f"{note}\n{result.extras}" if result.extras else note
-            return result
+                continue
 
-        failures.append((model, result))
+            break
 
-        if not _should_fallback(result):
-            xlog(user, f"Not falling back on status {result.status}")
-            return result
+        if out_of_time:
+            break
 
     # Every model in the chain failed
 
@@ -221,14 +299,22 @@ def _handle_request_chain(
 
     last_model, last_result = failures[-1]
 
+    # Only the last failure of each model is listed
+    last_failures: dict[str, JaiResult] = {}
+    for model, result in failures:
+        last_failures[model] = result
+
     details = "\n".join(
         f"ㅤ- `{model}`: {result.error.splitlines()[0] if result.error else result.status}"
-        for model, result in failures
+        for model, result in last_failures.items()
     )
 
-    last_result.error = (
-        f"All {len(failures)} of your models failed. Please try again.\n{details}"
-    )
+    if out_of_time:
+        summary = "The proxy ran out of time trying your models. Please try again."
+    else:
+        summary = f"All {len(last_failures)} of your models failed. Please try again."
+
+    last_result.error = f"{summary}\n{details}"
 
     if last_result.extras:
         last_result.extras = (

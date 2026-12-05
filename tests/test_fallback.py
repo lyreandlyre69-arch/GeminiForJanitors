@@ -7,6 +7,7 @@ from pytest_mock import MockerFixture
 
 from gfjproxy.handlers import (
     _fallback_chain,
+    _fallback_keys,
     _should_fallback,
     handle_chat_message,
 )
@@ -17,6 +18,8 @@ from gfjproxy.xuiduser import XUID, LocalUserStorage, UserSettings
 ################################################################################
 
 API_KEY = "AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+API_KEY_2 = "AIzaBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+API_KEY_3 = "AIzaCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
 
 CHAIN = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]
 
@@ -48,10 +51,16 @@ OVERLOADED = make_http_error(503, "UNAVAILABLE", "The model is overloaded")
 BAD_KEY = make_http_error(400, "INVALID_ARGUMENT", "API key not valid")
 
 
+@pytest.fixture(autouse=True)
+def no_retry_delay(mocker: MockerFixture):
+    mocker.patch("gfjproxy.handlers.RETRY_DELAY", 0)
+
+
 def run_chat(
     mocker: MockerFixture,
     side_effects: list[Any],
     *,
+    api_keys: list[str] | None = None,
     fallback: list[str] | None = None,
     saved_fallback: list[str] | None = None,
     message: str = "Hello",
@@ -78,7 +87,8 @@ def run_chat(
         user.fallback = saved_fallback
 
     jai_req = JaiRequest(
-        api_key=API_KEY,
+        api_key=(api_keys or [API_KEY])[0],
+        api_keys=api_keys or [API_KEY],
         models={"google": "gemini-2.5-flash"},
         quiet=True,
         quiet_commands=True,
@@ -159,15 +169,17 @@ def test_falls_back_to_second_model(mocker: MockerFixture):
 
 
 def test_falls_back_twice_to_the_last_model(mocker: MockerFixture):
+    # 3.8 is rate limited on the only key, 3.7 stays overloaded after its retry
     response, mock_post = run_chat(
         mocker,
-        [RATE_LIMITED, OVERLOADED, make_mock_response("Bot response.")],
+        [RATE_LIMITED, OVERLOADED, OVERLOADED, make_mock_response("Bot response.")],
         fallback=CHAIN,
     )
 
     assert response.status == 200
-    assert mock_post.call_count == 3
-    assert "gemini-3.6-flash" in mock_post.call_args_list[2].args[0]
+    assert mock_post.call_count == 4
+    assert "gemini-3.7-flash" in mock_post.call_args_list[2].args[0]
+    assert "gemini-3.6-flash" in mock_post.call_args_list[3].args[0]
 
 
 def test_falls_back_on_blocked_response(mocker: MockerFixture):
@@ -184,12 +196,12 @@ def test_falls_back_on_blocked_response(mocker: MockerFixture):
 def test_all_models_failing_asks_to_try_again(mocker: MockerFixture):
     response, mock_post = run_chat(
         mocker,
-        [RATE_LIMITED, OVERLOADED, ReadTimeout("")],
+        [RATE_LIMITED, OVERLOADED, OVERLOADED, ReadTimeout("")],
         fallback=CHAIN,
     )
 
     assert response.status != 200
-    assert mock_post.call_count == 3
+    assert mock_post.call_count == 4
     assert "Please try again." in response.message
     for model in CHAIN:
         assert model in response.message
@@ -292,3 +304,94 @@ def test_fallback_command_rejects_a_single_model():
             jai_req,
             ResponseHelper(),
         )
+
+
+################################################################################
+
+
+def used_key(mock_post: Any, call: int) -> str:
+    return mock_post.call_args_list[call].kwargs["headers"]["x-goog-api-key"]
+
+
+def test_keys_start_with_this_requests_key_and_keep_rotation_order():
+    jai_req = JaiRequest(
+        api_key=API_KEY_2,
+        api_keys=[API_KEY, API_KEY_2, "deepseek/sk-other", API_KEY_3, API_KEY_2],
+    )
+
+    assert _fallback_keys(jai_req, "google") == [API_KEY_2, API_KEY_3, API_KEY]
+
+
+def test_rate_limit_tries_the_same_model_on_the_next_key(mocker: MockerFixture):
+    response, mock_post = run_chat(
+        mocker,
+        [RATE_LIMITED, make_mock_response("Bot response.")],
+        api_keys=[API_KEY, API_KEY_2],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert response.message == "Bot response."  # no downgrade note
+    assert mock_post.call_count == 2
+    assert "gemini-3.8-flash" in mock_post.call_args_list[1].args[0]
+    assert used_key(mock_post, 0) == API_KEY
+    assert used_key(mock_post, 1) == API_KEY_2
+
+
+def test_downgrades_only_after_every_key_is_rate_limited(mocker: MockerFixture):
+    response, mock_post = run_chat(
+        mocker,
+        [RATE_LIMITED, RATE_LIMITED, RATE_LIMITED, make_mock_response("Bot response.")],
+        api_keys=[API_KEY, API_KEY_2, API_KEY_3],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert mock_post.call_count == 4
+    for call in range(3):
+        assert "gemini-3.8-flash" in mock_post.call_args_list[call].args[0]
+    assert "gemini-3.7-flash" in mock_post.call_args_list[3].args[0]
+    assert used_key(mock_post, 3) == API_KEY
+    assert "gemini-3.8-flash` failed (429)" in response.message
+
+
+def test_overload_retries_the_same_model_once(mocker: MockerFixture):
+    response, mock_post = run_chat(
+        mocker,
+        [OVERLOADED, make_mock_response("Bot response.")],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert response.message == "Bot response."
+    assert mock_post.call_count == 2
+    assert "gemini-3.8-flash" in mock_post.call_args_list[1].args[0]
+
+
+def test_timeout_moves_to_the_next_model_without_trying_other_keys(
+    mocker: MockerFixture,
+):
+    response, mock_post = run_chat(
+        mocker,
+        [ReadTimeout(""), make_mock_response("Bot response.")],
+        api_keys=[API_KEY, API_KEY_2],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert mock_post.call_count == 2
+    assert "gemini-3.7-flash" in mock_post.call_args_list[1].args[0]
+
+
+def test_chain_stops_when_out_of_time(mocker: MockerFixture):
+    mocker.patch("gfjproxy.handlers.CHAIN_TIME_BUDGET", -1)
+
+    response, mock_post = run_chat(
+        mocker,
+        [ReadTimeout(""), make_mock_response("Never reached.")],
+        fallback=CHAIN,
+    )
+
+    assert response.status != 200
+    assert mock_post.call_count == 1
+    assert "ran out of time" in response.message

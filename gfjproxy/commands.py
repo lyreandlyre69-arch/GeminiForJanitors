@@ -782,6 +782,12 @@ The proxy moves on to the next model when:
 - You hit a rate limit or ran out of quota for that model.
 - The answer comes back empty or blocked by the content filter.
 
+Before giving up on a model, the proxy tries harder to keep it:
+- If you hit a rate limit or ran out of quota, the same model is tried \
+with each of your other API keys first.
+- If the provider is briefly overloaded, the same model is retried once \
+after a short pause.
+
 The proxy does **not** switch models when the problem is on your side, \
 such as an invalid API key or a model name that does not exist: \
 switching would not fix those and would only waste your other models.
