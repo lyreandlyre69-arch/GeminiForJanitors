@@ -71,6 +71,7 @@ class JaiRequest:
 
     # Authorization header
     api_key: str = ""
+    api_keys: list[str] = field(default_factory=list)
     api_key_index: int = 1
     api_key_count: int = 1
 

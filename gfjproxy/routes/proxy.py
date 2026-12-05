@@ -71,6 +71,7 @@ def handle():
     user.inc_rcounter()
 
     jai_req.api_key = api_keys[api_key_index]
+    jai_req.api_keys = api_keys
     jai_req.api_key_index = api_key_index
     jai_req.api_key_count = len(api_keys)
 
