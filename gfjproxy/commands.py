@@ -781,6 +781,7 @@ The proxy moves on to the next model when:
 - The provider is down or overloaded (server errors).
 - You hit a rate limit or ran out of quota for that model.
 - The answer comes back empty or blocked by the content filter.
+- The answer is shorter than 200 words. Short answers are never sent to you.
 
 Before giving up on a model, the proxy tries harder to keep it:
 - If you hit a rate limit, the provider is overloaded, or the answer comes \

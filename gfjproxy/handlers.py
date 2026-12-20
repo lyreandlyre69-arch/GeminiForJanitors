@@ -150,6 +150,12 @@ RETRY_STATUSES = frozenset({500, 503, 529})
 # With a single key, these are retried once on that key before moving on.
 SAME_KEY_RETRY_STATUSES = frozenset({500, 502, 503, 529})
 
+# Chat replies shorter than this many words are not sent to the user. They are
+# treated like a blocked reply (502): the same model is tried on the user's
+# other keys, then the next model in the fallback chain. Only applies while a
+# fallback chain is set, and never to proxy tests.
+MIN_REPLY_WORDS = 200
+
 # Seconds to wait before retrying the same model.
 RETRY_DELAY = 2.0
 
@@ -206,6 +212,8 @@ def _handle_request_chain(
     jai_req: JaiRequest,
     messages: list[JaiMessage],
     settings: dict[str, Any] | None = None,
+    *,
+    min_words: int = 0,
 ) -> JaiResult:
     """Dispatch a request, falling back to the next model on failure.
 
@@ -216,6 +224,8 @@ def _handle_request_chain(
       a short pause for provider errors;
     - with a single key, a 500/502/503/529 retries the same model once;
     - a timeout (408/504) moves straight to the next model.
+
+    A reply shorter than min_words counts as a failed, empty reply (502).
 
     Without a fallback chain this behaves exactly like _handle_request."""
     provider_name, chain = _fallback_chain(jai_req.api_key, jai_req.fallback)
@@ -259,6 +269,15 @@ def _handle_request_chain(
                 break
 
             result = _handle_request(user, keys[key_index], models, messages, settings)
+
+            if result and min_words and (words := len(result.text.split())) < min_words:
+                xlog(user, f"Reply from {model} too short ({words} words)")
+                result = JaiResult(
+                    502,
+                    f"Reply too short ({words} words, minimum {min_words}).",
+                    extras=result.extras,
+                    metadata=result.metadata,
+                )
 
             if result:
                 if failures:
@@ -691,6 +710,7 @@ def handle_chat_message(
         jai_req,
         jai_req.messages,
         settings,
+        min_words=MIN_REPLY_WORDS,
     )
 
     user.valid = result.metadata.api_key_valid

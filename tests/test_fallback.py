@@ -10,6 +10,7 @@ from gfjproxy.handlers import (
     _fallback_keys,
     _should_fallback,
     handle_chat_message,
+    handle_proxy_test,
 )
 from gfjproxy.models import JaiMessage, JaiRequest, JaiResult
 from gfjproxy.utils import ResponseHelper
@@ -54,6 +55,12 @@ BAD_KEY = make_http_error(400, "INVALID_ARGUMENT", "API key not valid")
 @pytest.fixture(autouse=True)
 def no_retry_delay(mocker: MockerFixture):
     mocker.patch("gfjproxy.handlers.RETRY_DELAY", 0)
+
+
+@pytest.fixture(autouse=True)
+def no_min_reply_words(mocker: MockerFixture):
+    # Most tests use short mock replies; the minimum is tested on its own below.
+    mocker.patch("gfjproxy.handlers.MIN_REPLY_WORDS", 0)
 
 
 def run_chat(
@@ -464,3 +471,82 @@ def test_every_model_is_tried_on_every_key_in_order(mocker: MockerFixture):
         assert model in mock_post.call_args_list[call].args[0]
         assert used_key(mock_post, call) == key
     assert "gemini-3.8-flash` failed" in response.message
+
+
+################################################################################
+
+LONG_REPLY = " ".join(["word"] * 200)
+SHORT_REPLY = " ".join(["word"] * 199)
+
+
+def test_short_reply_tries_the_next_key_then_the_next_model(mocker: MockerFixture):
+    mocker.patch("gfjproxy.handlers.MIN_REPLY_WORDS", 200)
+
+    response, mock_post = run_chat(
+        mocker,
+        [
+            make_mock_response(SHORT_REPLY),
+            make_mock_response(SHORT_REPLY),
+            make_mock_response(LONG_REPLY),
+        ],
+        api_keys=[API_KEY, API_KEY_2],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert LONG_REPLY in response.message
+    assert mock_post.call_count == 3
+    assert "gemini-3.8-flash" in mock_post.call_args_list[1].args[0]
+    assert used_key(mock_post, 1) == API_KEY_2
+    assert "gemini-3.7-flash" in mock_post.call_args_list[2].args[0]
+    assert "gemini-3.8-flash` failed (502)" in response.message
+
+
+def test_reply_of_exactly_the_minimum_is_sent(mocker: MockerFixture):
+    mocker.patch("gfjproxy.handlers.MIN_REPLY_WORDS", 200)
+
+    response, mock_post = run_chat(
+        mocker, [make_mock_response(LONG_REPLY)], fallback=CHAIN
+    )
+
+    assert response.status == 200
+    assert mock_post.call_count == 1
+
+
+def test_short_replies_from_every_model_are_never_sent(mocker: MockerFixture):
+    mocker.patch("gfjproxy.handlers.MIN_REPLY_WORDS", 200)
+
+    response, mock_post = run_chat(
+        mocker,
+        [make_mock_response(SHORT_REPLY)] * 6,
+        fallback=CHAIN,
+    )
+
+    assert response.status != 200
+    assert mock_post.call_count == 6  # each model, retried once on the one key
+    assert SHORT_REPLY not in response.message
+    assert "too short (199 words" in response.message
+
+
+def test_proxy_test_ignores_the_minimum(mocker: MockerFixture):
+    mocker.patch("gfjproxy.handlers.MIN_REPLY_WORDS", 200)
+    mock_post = mocker.patch("gfjproxy.providers.gemini.http_client.post")
+    mock_response = mocker.Mock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = make_mock_response("TEST")
+    mock_response.raise_for_status.return_value = None
+    mock_post.return_value = mock_response
+
+    user = UserSettings(LocalUserStorage(), XUID("john", "smith"))
+    jai_req = JaiRequest(
+        api_key=API_KEY,
+        api_keys=[API_KEY],
+        models={"google": "gemini-2.5-flash"},
+        fallback=CHAIN,
+        messages=[JaiMessage.parse({"role": "user", "content": "Just say TEST"})],
+    )
+
+    response = handle_proxy_test(user, jai_req, ResponseHelper())
+
+    assert response.status == 200
+    assert mock_post.call_count == 1
