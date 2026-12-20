@@ -16,7 +16,9 @@ THINKING_LEVEL = "MEDIUM"
 
 # Gemini 3 and newer: sampling settings (temperature, top_k, top_p) are deprecated
 # and thinking depth is set with a thinking level instead of a token budget.
-_THINKING_LEVEL_MODELS = ("gemini-3", "gemini-4")
+# From Gemini Helium (Dec 2026) Google dropped the generation number from model
+# IDs, so those newer models are matched by name instead.
+_THINKING_LEVEL_MODELS = ("gemini-3", "gemini-4", "gemini-helium")
 
 # Models in that family that are not documented as accepting MEDIUM.
 # They are left on their own default thinking level.
