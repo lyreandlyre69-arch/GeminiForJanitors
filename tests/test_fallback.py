@@ -182,7 +182,9 @@ def test_falls_back_twice_to_the_last_model(mocker: MockerFixture):
     assert "gemini-3.6-flash" in mock_post.call_args_list[3].args[0]
 
 
-def test_falls_back_on_blocked_response(mocker: MockerFixture):
+def test_blocked_response_retries_the_same_model_once_with_one_key(
+    mocker: MockerFixture,
+):
     response, mock_post = run_chat(
         mocker,
         [make_blocked_response(), make_mock_response("Bot response.")],
@@ -190,7 +192,26 @@ def test_falls_back_on_blocked_response(mocker: MockerFixture):
     )
 
     assert response.status == 200
+    assert response.message == "Bot response."  # no downgrade note
     assert mock_post.call_count == 2
+    assert "gemini-3.8-flash" in mock_post.call_args_list[1].args[0]
+
+
+def test_falls_back_after_blocked_response_retry_fails(mocker: MockerFixture):
+    response, mock_post = run_chat(
+        mocker,
+        [
+            make_blocked_response(),
+            make_blocked_response(),
+            make_mock_response("Bot response."),
+        ],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert mock_post.call_count == 3
+    assert "gemini-3.8-flash" in mock_post.call_args_list[1].args[0]
+    assert "gemini-3.7-flash" in mock_post.call_args_list[2].args[0]
 
 
 def test_all_models_failing_asks_to_try_again(mocker: MockerFixture):
@@ -395,3 +416,51 @@ def test_chain_stops_when_out_of_time(mocker: MockerFixture):
     assert response.status != 200
     assert mock_post.call_count == 1
     assert "ran out of time" in response.message
+
+
+def test_blocked_response_tries_the_same_model_on_the_next_key(
+    mocker: MockerFixture,
+):
+    response, mock_post = run_chat(
+        mocker,
+        [make_blocked_response(), make_mock_response("Bot response.")],
+        api_keys=[API_KEY, API_KEY_2],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert response.message == "Bot response."
+    assert mock_post.call_count == 2
+    assert "gemini-3.8-flash" in mock_post.call_args_list[1].args[0]
+    assert used_key(mock_post, 1) == API_KEY_2
+
+
+def test_every_model_is_tried_on_every_key_in_order(mocker: MockerFixture):
+    response, mock_post = run_chat(
+        mocker,
+        [
+            OVERLOADED,
+            make_blocked_response(),
+            RATE_LIMITED,
+            RATE_LIMITED,
+            OVERLOADED,
+            make_mock_response("Bot response."),
+        ],
+        api_keys=[API_KEY, API_KEY_2, API_KEY_3],
+        fallback=CHAIN,
+    )
+
+    assert response.status == 200
+    assert mock_post.call_count == 6
+    expected = [
+        ("gemini-3.8-flash", API_KEY),
+        ("gemini-3.8-flash", API_KEY_2),
+        ("gemini-3.8-flash", API_KEY_3),
+        ("gemini-3.7-flash", API_KEY),
+        ("gemini-3.7-flash", API_KEY_2),
+        ("gemini-3.7-flash", API_KEY_3),
+    ]
+    for call, (model, key) in enumerate(expected):
+        assert model in mock_post.call_args_list[call].args[0]
+        assert used_key(mock_post, call) == key
+    assert "gemini-3.8-flash` failed" in response.message

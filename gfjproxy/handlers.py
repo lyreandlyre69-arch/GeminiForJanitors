@@ -138,13 +138,17 @@ def _handle_request(
 # 429: rate limited or out of quota. 502 also covers empty/filtered responses.
 FALLBACK_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
 
-# Quota and rate limits apply per API key, so another of the user's keys may
-# still be able to serve the same model.
-OTHER_KEY_STATUSES = frozenset({429})
+# Failures where the same model is tried on each of the user's other keys before
+# moving on: rate limits and quota (429), blocked or empty replies (502) and
+# provider hiccups (500/503/529). Timeouts (408/504) are left out: they mean the
+# model is slow, not the key, and each one can take up to 90 seconds.
+OTHER_KEY_STATUSES = frozenset({429, 500, 502, 503, 529})
 
-# Short-lived provider hiccups: the same model is retried once, after a pause,
-# before moving on.
+# Short-lived provider hiccups get a pause before the next attempt.
 RETRY_STATUSES = frozenset({500, 503, 529})
+
+# With a single key, these are retried once on that key before moving on.
+SAME_KEY_RETRY_STATUSES = frozenset({500, 502, 503, 529})
 
 # Seconds to wait before retrying the same model.
 RETRY_DELAY = 2.0
@@ -205,10 +209,13 @@ def _handle_request_chain(
 ) -> JaiResult:
     """Dispatch a request, falling back to the next model on failure.
 
-    Each model is tried on every one of the user's keys before moving on:
-    - a rate limit or quota error (429) moves to the user's next key;
-    - a temporary provider error (500/503/529) retries the same model once;
-    - anything else worth a fallback moves straight to the next model.
+    Models are tried in the chain's order, and each model is tried on every one
+    of the user's keys before moving on:
+    - a rate limit (429), blocked or empty reply (502) or temporary provider
+      error (500/503/529) tries the same model on the user's next key, after
+      a short pause for provider errors;
+    - with a single key, a 500/502/503/529 retries the same model once;
+    - a timeout (408/504) moves straight to the next model.
 
     Without a fallback chain this behaves exactly like _handle_request."""
     provider_name, chain = _fallback_chain(jai_req.api_key, jai_req.fallback)
@@ -256,8 +263,11 @@ def _handle_request_chain(
             if result:
                 if failures:
                     track_stats("r.fallback.recovered")
-                    failed_model, failed_result = failures[-1]
-                    if failed_model != model:
+                    # Report the last failure of a higher model, if any, even
+                    # when this model also failed on an earlier key.
+                    earlier = [(m, r) for m, r in failures if m != model]
+                    if earlier:
+                        failed_model, failed_result = earlier[-1]
                         note = (
                             f"`{failed_model}` failed ({failed_result.status}), "
                             f"this message was answered by `{model}`."
@@ -273,19 +283,26 @@ def _handle_request_chain(
                 xlog(user, f"Not falling back on status {result.status}")
                 return result
 
-            if result.status in RETRY_STATUSES and not retried:
-                retried = True
-                xlog(user, f"Retrying {model} after status {result.status}")
-                time.sleep(RETRY_DELAY)
-                continue
-
             if result.status in OTHER_KEY_STATUSES and key_index + 1 < len(keys):
+                if result.status in RETRY_STATUSES:
+                    time.sleep(RETRY_DELAY)
                 key_index += 1
                 xlog(
                     user,
                     f"Trying {model} with key {key_index + 1}/{len(keys)}"
                     f" after status {result.status}",
                 )
+                continue
+
+            if (
+                len(keys) == 1
+                and result.status in SAME_KEY_RETRY_STATUSES
+                and not retried
+            ):
+                retried = True
+                xlog(user, f"Retrying {model} after status {result.status}")
+                if result.status in RETRY_STATUSES:
+                    time.sleep(RETRY_DELAY)
                 continue
 
             break
