@@ -22,6 +22,9 @@ SETTINGS = {
         "gemini-3.1-pro-preview",
         "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-helium",
     ],
 )
 def test_modern_models_use_thinking_level(model: str):
